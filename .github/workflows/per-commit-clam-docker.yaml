@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Check out repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       # The branch the code lives on: the pushed branch, or the branch a pull
       # request will land on. dev15 -> 15, dev16 -> 16, ...; master yields an
