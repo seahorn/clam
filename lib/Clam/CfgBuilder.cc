@@ -1323,6 +1323,13 @@ std::optional<z_number> CrabIntraBlockBuilder::evalOffset(Value &v,
 // v is a pointer operand. It tries to figure out its numerical
 // offset. If it can it returns an unconstrained variable.
 lin_exp_t CrabIntraBlockBuilder::inferArrayIndex(Value *v, LLVMContext &ctx, Region reg) {
+  // The havoc is needed because the memory access can be executed several
+  // times with different offsets (e.g., in a loop).
+  auto mkUnknownIndex = [this, v]() {
+    var_t idx = m_lfac.mkIntVar(getPointerSizeInBits());
+    m_bb.havoc(idx, valueToStr(*v));
+    return idx;
+  };
   auto offsetOpt = evalOffset(*v, ctx);
   if (offsetOpt.has_value()) {
     // we were able to get the offset statically
@@ -1335,7 +1342,7 @@ lin_exp_t CrabIntraBlockBuilder::inferArrayIndex(Value *v, LLVMContext &ctx, Reg
           // This is unexpected so we print a warning
           CLAM_WARNING("Could not find shadow gep variable for " << *GEPI);
         }
-        return m_lfac.mkIntVar(getPointerSizeInBits());
+        return mkUnknownIndex();
       } else {
         return it->second;
       }
@@ -1343,11 +1350,11 @@ lin_exp_t CrabIntraBlockBuilder::inferArrayIndex(Value *v, LLVMContext &ctx, Reg
       CRAB_LOG("cfg-gep", const Function &F = *(Arg->getParent()); CLAM_WARNING(
                    "cannot infer statically base address of formal input "
                    << *Arg << " at function " << F.getName()));
-      return m_lfac.mkIntVar(getPointerSizeInBits());
+      return mkUnknownIndex();
     } else {
       CRAB_LOG("cfg-gep",
                CLAM_WARNING("cannot infer statically base address of  " << *v));
-      return m_lfac.mkIntVar(getPointerSizeInBits());
+      return mkUnknownIndex();
     }
   }
 }
@@ -2689,16 +2696,11 @@ void CrabIntraBlockBuilder::doGep(GetElementPtrInst &I, var_t lhs, std::optional
           (lhs.get_type().get_integer_bitwidth() ==
            base.value().get_type().get_integer_bitwidth())));
   
+  // The regions are only used by gep_ref. If lhs is an integer then the
+  // offset is well defined even if some of the regions are unknown.
   Region rgn = getRegion(m_mem, m_func_regions, m_params, I, I);
-  if (lhs.get_type().is_integer() && rgn.isUnknown()) {
-    return;
-  }
-
   Region base_rgn =
       getRegion(m_mem, m_func_regions, m_params, I, *I.getPointerOperand());
-  if (lhs.get_type().is_integer() && base_rgn.isUnknown()) {
-    return;
-  }
 
   // -- translation if the GEP offset is constant
   APInt offset(getPointerSizeInBits(), 0);
@@ -2939,23 +2941,26 @@ void CrabIntraBlockBuilder::visitGetElementPtrInst(GetElementPtrInst &I) {
     Value *Ptr = I.getPointerOperand();
     Ptr = Ptr->stripPointerCasts();
     var_t shadowGep = m_lfac.mkIntVar(getPointerSizeInBits());
-    const bool isSingletonMemory = isa<AllocaInst>(Ptr) || isa<GlobalVariable>(Ptr);
-    if (isSingletonMemory) {
-      std::optional<var_t> baseAddress = std::nullopt; /* i.e., zero base address*/
-      // Check if the GEP pointer operand is the result of another GEP
-      // instruction
-      if (GetElementPtrInst *GepPtr = dyn_cast<GetElementPtrInst>(Ptr)) {
-        auto it = m_gep_map.find(GepPtr);
-        if (it != m_gep_map.end()) {
-          var_t gepVar = it->second;
-          assert(gepVar.get_type().is_integer());
-	  baseAddress = gepVar;
-        }
+    bool isKnownBase = isa<AllocaInst>(Ptr) || isa<GlobalVariable>(Ptr);
+    std::optional<var_t> baseAddress = std::nullopt; /* i.e., zero base address*/
+    // Check if the GEP pointer operand is the result of another GEP
+    // instruction. If so, the base is the offset of that GEP.
+    if (GetElementPtrInst *GepPtr = dyn_cast<GetElementPtrInst>(Ptr)) {
+      auto it = m_gep_map.find(GepPtr);
+      if (it != m_gep_map.end()) {
+        assert(it->second.get_type().is_integer());
+        baseAddress = it->second;
+        isKnownBase = true;
       }
+    }
+    if (isKnownBase) {
       // Translate GEP as a sequence of arithmetic operations + assign
       doGep(I, shadowGep, baseAddress);
     } else {
-      // Translate the GEP to an unconstrained Crab variable
+      // Translate the GEP to an unconstrained Crab variable. The havoc is
+      // needed: the GEP can be executed several times (e.g., in a loop) and
+      // without it the array domain would see always the same index.
+      m_bb.havoc(shadowGep, valueToStr(I));
       CRAB_LOG("cfg-gep",
                CLAM_WARNING("cannot infer statically base address of  "
                             << *Ptr << " at function "
